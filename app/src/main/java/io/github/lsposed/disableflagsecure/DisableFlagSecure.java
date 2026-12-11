@@ -4,6 +4,9 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.hardware.display.DisplayManager;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Build;
 import android.util.Log;
 import android.util.Pair;
@@ -32,7 +35,12 @@ public class DisableFlagSecure extends XposedModule {
     private static final String OPLUS_SCREENRECORDER = "com.oplus.screenrecorder";
 
     private static XposedModule module;
-    private ModuleConfig config = ModuleConfig.disabled();
+    private volatile ModuleConfig config = ModuleConfig.disabled();
+    private ModuleConfig.Mode bootMode = ModuleConfig.Mode.DISABLED;
+    private SharedPreferences remoteConfig;
+    private SharedPreferences.OnSharedPreferenceChangeListener configListener;
+    private Handler configHandler;
+    private Runnable configUpdate;
     private Pair<String, ClassLoader> param;
     private final Set<String> hookedIds = new HashSet<>();
 
@@ -40,7 +48,9 @@ public class DisableFlagSecure extends XposedModule {
     public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
         module = this;
         try {
-            config = ModuleConfig.read(getRemotePreferences(ModuleConfig.GROUP));
+            remoteConfig = getRemotePreferences(ModuleConfig.GROUP);
+            config = ModuleConfig.read(remoteConfig);
+            bootMode = config.mode;
         } catch (Throwable t) {
             log(Log.WARN, TAG, "Configuration unavailable; leaving protections intact", t);
         }
@@ -48,7 +58,7 @@ public class DisableFlagSecure extends XposedModule {
 
     @Override
     public void onSystemServerStarting(@NonNull SystemServerStartingParam param) {
-        if (config.mode == ModuleConfig.Mode.DISABLED) return;
+        // Install the selective hook even with an empty allowlist or disabled boot mode.
         var classLoader = param.getClassLoader();
         this.param = Pair.create("system", classLoader);
         try {
@@ -57,11 +67,12 @@ public class DisableFlagSecure extends XposedModule {
             log(Log.ERROR, TAG, "deoptimize system server failed", t);
         }
 
-        if (config.mode == ModuleConfig.Mode.GLOBAL) {
+        if (bootMode == ModuleConfig.Mode.GLOBAL) {
             hookSystemServer(classLoader);
-        } else if (!config.apps.isEmpty()) {
+        } else {
             try {
                 hookSelectedWindows(classLoader);
+                observeSelectiveConfig(classLoader);
             } catch (Throwable t) {
                 log(Log.ERROR, TAG, "Selective window hook unavailable; protections intact", t);
             }
@@ -70,11 +81,69 @@ public class DisableFlagSecure extends XposedModule {
 
     private void hookSelectedWindows(ClassLoader loader) throws ReflectiveOperationException {
         var window = loader.loadClass("com.android.server.wm.WindowState");
-        var policy = new SelectiveWindowPolicy(loader, window, config);
+        var policy = new SelectiveWindowPolicy(loader, window);
+        deoptimize(window.getDeclaredMethod("isSecureLocked"));
+        var root = loader.loadClass("com.android.server.wm.RootWindowContainer");
+        deoptimizeMethods(root, "refreshSecureSurfaceState", "setSecureSurfaceState");
+        Arrays.stream(root.getDeclaredMethods())
+                .filter(m -> m.getName().startsWith("lambda$refreshSecureSurfaceState$")
+                        || m.getName().startsWith("lambda$setSecureSurfaceState$"))
+                .forEach(this::deoptimize);
         hookE(window.getDeclaredMethod("isSecureLocked")).intercept(chain -> {
-            if (policy.mayClearFlag(chain.getThisObject())) return false;
+            if (policy.mayClearFlag(chain.getThisObject(), config)) return false;
             return chain.proceed();
         });
+    }
+
+    private void observeSelectiveConfig(ClassLoader loader) {
+        if (remoteConfig == null) return;
+        configHandler = new Handler(Looper.getMainLooper());
+        configUpdate = () -> {
+            ModuleConfig next;
+            try {
+                next = ModuleConfig.read(remoteConfig);
+                // Never activate original global hooks in a running selective process.
+                if (next.mode == ModuleConfig.Mode.GLOBAL) next = ModuleConfig.disabled();
+            } catch (Throwable t) {
+                next = ModuleConfig.disabled();
+                log(Log.WARN, TAG, "Configuration update failed; restoring protections", t);
+            }
+            ModuleConfig previous = config;
+            if (previous.mode == next.mode && previous.apps.equals(next.apps)) return;
+            config = next;
+            refreshSecureSurfaces(loader);
+        };
+        // Keep a strong reference: preference listeners may be stored weakly.
+        configListener = (prefs, key) -> {
+            if (key == null || ModuleConfig.MODE.equals(key) || ModuleConfig.APPS.equals(key)) {
+                configHandler.removeCallbacks(configUpdate);
+                configHandler.post(configUpdate);
+            }
+        };
+        remoteConfig.registerOnSharedPreferenceChangeListener(configListener);
+        configHandler.post(configUpdate);
+    }
+
+    private void refreshSecureSurfaces(ClassLoader loader) {
+        try {
+            // Use WMS's own locking and secure-state recomputation; do not change capture permissions.
+            var serviceManager = Class.forName("android.os.ServiceManager");
+            var getService = serviceManager.getDeclaredMethod("getService", String.class);
+            var wm = getService.invoke(null, "window");
+            var wms = loader.loadClass("com.android.server.wm.WindowManagerService");
+            if (!wms.isInstance(wm)) throw new IllegalStateException("Local WMS unavailable");
+            try {
+                var refresh = wms.getDeclaredMethod("refreshScreenCaptureDisabled");
+                refresh.setAccessible(true);
+                refresh.invoke(wm);
+            } catch (NoSuchMethodException e) {
+                var refresh = wms.getDeclaredMethod("refreshScreenCaptureDisabled", int.class);
+                refresh.setAccessible(true);
+                refresh.invoke(wm, 0);
+            }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "Secure surface refresh unavailable; recreate affected app windows", t);
+        }
     }
 
     private void hookSystemServer(ClassLoader classLoader) {
@@ -173,7 +242,7 @@ public class DisableFlagSecure extends XposedModule {
     @SuppressLint("PrivateApi")
     @Override
     public void onPackageReady(@NonNull PackageReadyParam param) {
-        if (config.mode != ModuleConfig.Mode.GLOBAL || !param.isFirstPackage()) return;
+        if (bootMode != ModuleConfig.Mode.GLOBAL || !param.isFirstPackage()) return;
 
         var classLoader = param.getClassLoader();
         var packageName = param.getPackageName();

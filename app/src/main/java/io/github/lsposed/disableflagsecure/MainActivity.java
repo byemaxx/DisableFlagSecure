@@ -5,6 +5,10 @@ import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.Drawable;
+import android.util.LruCache;
+import android.view.WindowInsets;
+import android.view.Gravity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -28,6 +32,9 @@ public final class MainActivity extends Activity {
     private AppAdapter adapter;
     private XposedService connected;
     private SharedPreferences prefs;
+    private ModuleConfig.Mode savedMode = ModuleConfig.Mode.DISABLED;
+    private boolean globalTransitionPending;
+    private final LruCache<String, Drawable> icons = new LruCache<>(64);
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             XposedService service = ((ModuleApplication) getApplication()).service();
@@ -47,6 +54,13 @@ public final class MainActivity extends Activity {
         int p = dp(16);
         layout.setPadding(p, p, p, p);
         setContentView(layout);
+        layout.setOnApplyWindowInsetsListener((v, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            var ime = insets.getInsets(WindowInsets.Type.ime());
+            v.setPadding(p + bars.left, p + bars.top, p + bars.right, p + Math.max(bars.bottom, ime.bottom));
+            return insets;
+        });
+        layout.requestApplyInsets();
         TextView title = new TextView(this);
         title.setText("DisableFlagSecure");
         title.setTextSize(26);
@@ -61,7 +75,7 @@ public final class MainActivity extends Activity {
         modes.check(100);
         layout.addView(modes);
         TextView note = new TextView(this);
-        note.setText("Save, then reboot the device to apply changes. Until reboot, the previous mode may remain active. Selected mode preserves system capture checks and does not suppress screenshot or recording detection.");
+        note.setText("Selected apps are shown first. Save to update the allowlist without rebooting. If an existing window does not refresh, force-stop and reopen that app. Switching to or from All apps requires a reboot.");
         note.setPadding(0, dp(8), 0, dp(8));
         layout.addView(note);
         search = new EditText(this);
@@ -75,9 +89,9 @@ public final class MainActivity extends Activity {
         list.setAdapter(adapter);
         layout.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         save = new Button(this);
-        save.setText("Save configuration (reboot required)");
+        save.setText("Save configuration");
         save.setOnClickListener(v -> {
-            if (mode() == ModuleConfig.Mode.GLOBAL) {
+            if (mode() == ModuleConfig.Mode.GLOBAL && savedMode != ModuleConfig.Mode.GLOBAL) {
                 new AlertDialog.Builder(this).setTitle("Enable global mode?")
                     .setMessage("The original module disables capture protections system-wide, including unselected apps. Disable the original module if installed separately. Reboot after saving.")
                     .setNegativeButton("Cancel", null)
@@ -130,6 +144,8 @@ public final class MainActivity extends Activity {
             try {
                 SharedPreferences remote = service.getRemotePreferences(ModuleConfig.GROUP);
                 ModuleConfig cfg = ModuleConfig.read(remote);
+                savedMode = cfg.mode;
+                globalTransitionPending = getPreferences(MODE_PRIVATE).getInt("pending_global_boot", -1) == bootCount();
                 selected.clear();
                 selected.addAll(cfg.apps);
                 modes.check(switch (cfg.mode) {
@@ -152,17 +168,39 @@ public final class MainActivity extends Activity {
         try {
             Set<String> installed = new HashSet<>();
             for (App app : apps) if (selected.contains(app.key())) installed.add(app.key());
+            boolean needsReboot = rebootRequired();
             boolean ok = prefs.edit().putString(ModuleConfig.MODE, mode().name())
                     .putStringSet(ModuleConfig.APPS, installed).commit();
-            status.setText(ok ? "Saved. Reboot required." : "Save failed; do not assume changes were applied.");
+            if (ok) {
+                if (needsReboot) {
+                    globalTransitionPending = true;
+                    getPreferences(MODE_PRIVATE).edit().putInt("pending_global_boot", bootCount()).apply();
+                }
+                savedMode = mode();
+                status.setText(needsReboot ? "Saved. Reboot required for global mode transition."
+                        : "Saved. Allowlist updated; reopen affected apps if needed. Verify protection after deselecting.");
+                updateControls();
+            } else {
+                status.setText("Save failed; do not assume changes were applied.");
+            }
         } catch (RuntimeException e) {
             status.setText("Save failed; reconnect to LSPosed.");
         }
     }
 
+    private int bootCount() {
+        return android.provider.Settings.Global.getInt(getContentResolver(), "boot_count", -2);
+    }
+
+    private boolean rebootRequired() {
+        return globalTransitionPending || (savedMode != mode()
+                && (savedMode == ModuleConfig.Mode.GLOBAL || mode() == ModuleConfig.Mode.GLOBAL));
+    }
+
     private void updateControls() {
         if (save == null) return;
         boolean ready = prefs != null;
+        save.setText(rebootRequired() ? "Save configuration (reboot required)" : "Save configuration");
         save.setEnabled(ready);
         for (int i = 0; i < modes.getChildCount(); i++) modes.getChildAt(i).setEnabled(ready);
         if (adapter != null) adapter.notifyDataSetChanged();
@@ -177,6 +215,8 @@ public final class MainActivity extends Activity {
             if (selected.contains(app.key())) installedSelected++;
             if ((app.label + " " + app.pkg).toLowerCase(Locale.ROOT).contains(query)) visible.add(app);
         }
+        visible.sort(Comparator.comparing((App a) -> !selected.contains(a.key()))
+                .thenComparing(App::label, String.CASE_INSENSITIVE_ORDER).thenComparing(App::pkg));
         count.setText(installedSelected + " selected • " + visible.size() + " shown (primary user)");
         adapter.notifyDataSetChanged();
     }
@@ -191,19 +231,39 @@ public final class MainActivity extends Activity {
         @Override public long getItemId(int pos) { return pos; }
         @Override public View getView(int pos, View convert, ViewGroup parent) {
             App app = visible.get(pos);
-            CheckBox box = convert instanceof CheckBox ? (CheckBox) convert : new CheckBox(MainActivity.this);
+            LinearLayout row;
+            ImageView icon;
+            CheckBox box;
+            if (convert instanceof LinearLayout) {
+                row = (LinearLayout) convert;
+                icon = (ImageView) row.getChildAt(0);
+                box = (CheckBox) row.getChildAt(1);
+            } else {
+                row = new LinearLayout(MainActivity.this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(6), dp(8), dp(6));
+                icon = new ImageView(MainActivity.this);
+                row.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                box = new CheckBox(MainActivity.this);
+                box.setPadding(dp(12), dp(6), 0, dp(6));
+                row.addView(box, new LinearLayout.LayoutParams(0, -2, 1));
+            }
+            Drawable drawable = icons.get(app.pkg);
+            if (drawable == null) {
+                try { drawable = getPackageManager().getApplicationIcon(app.pkg); }
+                catch (PackageManager.NameNotFoundException e) { drawable = getPackageManager().getDefaultActivityIcon(); }
+                icons.put(app.pkg, drawable);
+            }
+            icon.setImageDrawable(drawable);
             box.setOnCheckedChangeListener(null);
             box.setText(app.label + "\n" + app.pkg);
-            box.setPadding(dp(8), dp(8), dp(8), dp(8));
             box.setChecked(selected.contains(app.key()));
             box.setEnabled(prefs != null && mode() == ModuleConfig.Mode.SELECTIVE);
             box.setOnCheckedChangeListener((b, checked) -> {
                 if (checked) selected.add(app.key()); else selected.remove(app.key());
-                int n = 0;
-                for (App a : apps) if (selected.contains(a.key())) n++;
-                count.setText(n + " selected • " + visible.size() + " shown (primary user)");
+                filter();
             });
-            return box;
+            return row;
         }
     }
 }

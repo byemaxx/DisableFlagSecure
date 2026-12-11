@@ -8,15 +8,13 @@ import java.lang.reflect.Method;
 
 /** Window ownership must be resolved before changing any secure state. */
 final class SelectiveWindowPolicy {
-    private final ModuleConfig config;
     private final Method ownerUid, ownerPackage, policyInstance, policyAllowed;
     private final Field attrs, showUser;
     private final Field wmService, sensitivePackages;
     private final Method sensitiveBlocked, windowToken;
 
-    SelectiveWindowPolicy(ClassLoader loader, Class<?> window, ModuleConfig config)
+    SelectiveWindowPolicy(ClassLoader loader, Class<?> window)
             throws ReflectiveOperationException {
-        this.config = config;
         ownerUid = method(window, "getOwningUid");
         ownerPackage = method(window, "getOwningPackage");
         attrs = field(window, "mAttrs");
@@ -47,7 +45,7 @@ final class SelectiveWindowPolicy {
         }
     }
 
-    boolean mayClearFlag(Object window) {
+    boolean mayClearFlag(Object window, ModuleConfig config) {
         try {
             int uid = (Integer) ownerUid.invoke(window);
             String pkg = (String) ownerPackage.invoke(window);
