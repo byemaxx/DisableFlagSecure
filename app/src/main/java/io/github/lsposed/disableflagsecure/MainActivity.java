@@ -66,21 +66,19 @@ public final class MainActivity extends Activity {
         title.setTextSize(26);
         layout.addView(title);
         status = new TextView(this);
-        status.setPadding(0, dp(8), 0, dp(8));
+        status.setPadding(0, dp(4), 0, dp(4));
+        status.setTextSize(13);
+        status.setVisibility(View.GONE);
         layout.addView(status);
         modes = new RadioGroup(this);
         addMode("Disabled", 100);
         addMode("Selected apps only", 101);
-        addMode("All apps (original behavior)", 102);
+        addMode("All apps", 102);
         modes.check(100);
         layout.addView(modes);
-        TextView note = new TextView(this);
-        note.setText("Selected apps are shown first. Save to update the allowlist without rebooting. If an existing window does not refresh, force-stop and reopen that app. Switching to or from All apps requires a reboot.");
-        note.setPadding(0, dp(8), 0, dp(8));
-        layout.addView(note);
         search = new EditText(this);
         search.setSingleLine(true);
-        search.setHint("Search application or package");
+        search.setHint("Search apps");
         layout.addView(search);
         count = new TextView(this);
         layout.addView(count);
@@ -89,7 +87,7 @@ public final class MainActivity extends Activity {
         list.setAdapter(adapter);
         layout.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         save = new Button(this);
-        save.setText("Save configuration");
+        save.setText("Save");
         save.setOnClickListener(v -> {
             if (mode() == ModuleConfig.Mode.GLOBAL && savedMode != ModuleConfig.Mode.GLOBAL) {
                 new AlertDialog.Builder(this).setTitle("Enable global mode?")
@@ -139,7 +137,7 @@ public final class MainActivity extends Activity {
         connected = service;
         prefs = null;
         if (service == null) {
-            status.setText("LSPosed service not connected. Enable this module in LSPosed.");
+            showStatus("LSPosed not connected");
         } else {
             try {
                 SharedPreferences remote = service.getRemotePreferences(ModuleConfig.GROUP);
@@ -154,9 +152,9 @@ public final class MainActivity extends Activity {
                     case GLOBAL -> 102;
                 });
                 prefs = remote;
-                status.setText("LSPosed service connected. Showing saved configuration, not live hook status.");
+                showStatus(globalTransitionPending ? "Reboot required" : null);
             } catch (RuntimeException e) {
-                status.setText("Cannot read LSPosed configuration. Changes disabled.");
+                showStatus("Unable to read configuration");
             }
         }
         updateControls();
@@ -177,15 +175,20 @@ public final class MainActivity extends Activity {
                     getPreferences(MODE_PRIVATE).edit().putInt("pending_global_boot", bootCount()).apply();
                 }
                 savedMode = mode();
-                status.setText(needsReboot ? "Saved. Reboot required for global mode transition."
-                        : "Saved. Allowlist updated; reopen affected apps if needed. Verify protection after deselecting.");
+                showStatus(needsReboot ? "Reboot required" : null);
+                Toast.makeText(this, needsReboot ? "Saved. Reboot required." : "Saved", Toast.LENGTH_SHORT).show();
                 updateControls();
             } else {
-                status.setText("Save failed; do not assume changes were applied.");
+                showStatus("Save failed");
             }
         } catch (RuntimeException e) {
-            status.setText("Save failed; reconnect to LSPosed.");
+            showStatus("Save failed");
         }
+    }
+
+    private void showStatus(String message) {
+        status.setText(message);
+        status.setVisibility(message == null ? View.GONE : View.VISIBLE);
     }
 
     private int bootCount() {
@@ -200,7 +203,7 @@ public final class MainActivity extends Activity {
     private void updateControls() {
         if (save == null) return;
         boolean ready = prefs != null;
-        save.setText(rebootRequired() ? "Save configuration (reboot required)" : "Save configuration");
+        save.setText(rebootRequired() ? "Save (reboot required)" : "Save");
         save.setEnabled(ready);
         for (int i = 0; i < modes.getChildCount(); i++) modes.getChildAt(i).setEnabled(ready);
         if (adapter != null) adapter.notifyDataSetChanged();
@@ -217,7 +220,7 @@ public final class MainActivity extends Activity {
         }
         visible.sort(Comparator.comparing((App a) -> !selected.contains(a.key()))
                 .thenComparing(App::label, String.CASE_INSENSITIVE_ORDER).thenComparing(App::pkg));
-        count.setText(installedSelected + " selected • " + visible.size() + " shown (primary user)");
+        count.setText(installedSelected + " selected • " + visible.size() + " shown");
         adapter.notifyDataSetChanged();
     }
 
