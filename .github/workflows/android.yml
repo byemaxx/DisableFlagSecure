@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - selective-screenshot
   pull_request:
   workflow_dispatch:
 
@@ -37,17 +38,22 @@ jobs:
             echo ${{ secrets.SIGNING_KEY }} | base64 --decode > key.jks
           fi
 
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-37.1' 'build-tools;36.1.0'
+
       - name: Build with Gradle
         run: ./gradlew assemble
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
+          name: release-apk
           path: app/build/outputs/apk/release/*.apk
           archive: false
 
       - name: Upload debug artifact
         uses: actions/upload-artifact@v7
         with:
+          name: debug-apk
           path: app/build/outputs/apk/debug/*.apk
           archive: false
