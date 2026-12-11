@@ -8,6 +8,9 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Build;
+import android.os.Binder;
+import android.util.ArraySet;
+import java.lang.reflect.Method;
 import android.util.Log;
 import android.util.Pair;
 import android.view.SurfaceControl;
@@ -72,9 +75,16 @@ public class DisableFlagSecure extends XposedModule {
         } else {
             try {
                 hookSelectedWindows(classLoader);
-                observeSelectiveConfig(classLoader);
+
             } catch (Throwable t) {
                 log(Log.ERROR, TAG, "Selective window hook unavailable; protections intact", t);
+            }
+            installSelectiveDetection(classLoader);
+            try {
+                observeSelectiveConfig(classLoader);
+            } catch (Throwable t) {
+                config = ModuleConfig.disabled();
+                log(Log.WARN, TAG, "Cannot observe configuration; protections intact", t);
             }
         }
     }
@@ -109,13 +119,17 @@ public class DisableFlagSecure extends XposedModule {
                 log(Log.WARN, TAG, "Configuration update failed; restoring protections", t);
             }
             ModuleConfig previous = config;
-            if (previous.mode == next.mode && previous.apps.equals(next.apps)) return;
+            if (previous.mode == next.mode && previous.apps.equals(next.apps)
+                    && previous.disableDetection == next.disableDetection) return;
             config = next;
-            refreshSecureSurfaces(loader);
+            if (previous.mode != next.mode || !previous.apps.equals(next.apps)) {
+                refreshSecureSurfaces(loader);
+            }
         };
         // Keep a strong reference: preference listeners may be stored weakly.
         configListener = (prefs, key) -> {
-            if (key == null || ModuleConfig.MODE.equals(key) || ModuleConfig.APPS.equals(key)) {
+            if (key == null || ModuleConfig.MODE.equals(key) || ModuleConfig.APPS.equals(key)
+                    || ModuleConfig.DETECTION.equals(key)) {
                 configHandler.removeCallbacks(configUpdate);
                 configHandler.post(configUpdate);
             }
@@ -143,6 +157,107 @@ public class DisableFlagSecure extends XposedModule {
             }
         } catch (Throwable t) {
             log(Log.WARN, TAG, "Secure surface refresh unavailable; recreate affected app windows", t);
+        }
+    }
+
+    private void installSelectiveDetection(ClassLoader loader) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                hookSelectedScreenshotDetection(loader);
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "Selective screenshot detection unavailable", t);
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            try {
+                hookSelectedRecordingDetection(loader);
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "Selective recording detection unavailable", t);
+            }
+        }
+    }
+
+    private void hookSelectedScreenshotDetection(ClassLoader loader)
+            throws ReflectiveOperationException {
+        var activity = loader.loadClass("com.android.server.wm.ActivityRecord");
+        var report = activity.getDeclaredMethod("reportScreenCaptured");
+        var uid = activity.getDeclaredMethod("getUid");
+        var pkg = activity.getDeclaredField("packageName");
+        uid.setAccessible(true);
+        pkg.setAccessible(true);
+        if (report.getReturnType() != void.class) throw new NoSuchMethodException("reportScreenCaptured");
+        hookE(report).intercept(chain -> {
+            ModuleConfig snapshot = config;
+            if (snapshot.disableDetection && snapshot.mode == ModuleConfig.Mode.SELECTIVE) {
+                try {
+                    Object record = chain.getThisObject();
+                    if (snapshot.allows((Integer) uid.invoke(record), (String) pkg.get(record))) {
+                        return null;
+                    }
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // Keep original delivery if ownership is not available.
+                }
+            }
+            return chain.proceed();
+        });
+    }
+
+    private void hookSelectedRecordingDetection(ClassLoader loader)
+            throws ReflectiveOperationException {
+        var controller = loader.loadClass("com.android.server.wm.ScreenRecordingCallbackController");
+        var callback = loader.loadClass("android.window.IScreenRecordingCallback");
+        var register = controller.getDeclaredMethod("register", callback);
+        var dispatch = controller.getDeclaredMethod("dispatchCallbacks", ArraySet.class, boolean.class);
+        var globals = loader.loadClass("android.app.AppGlobals");
+        var getPm = globals.getDeclaredMethod("getPackageManager");
+        var packagesForUid = loader.loadClass("android.content.pm.IPackageManager")
+                .getMethod("getPackagesForUid", int.class);
+        if (register.getReturnType() != boolean.class || dispatch.getReturnType() != void.class) {
+            throw new NoSuchMethodException("Unexpected recording controller signature");
+        }
+        // Preserve real registration so toggling the setting does not require re-registering.
+        hookE(register).intercept(chain -> {
+            int uid = Binder.getCallingUid();
+            Object result = chain.proceed();
+            return suppressRecordingUid(config, uid, getPm, packagesForUid) ? false : result;
+        });
+        hookE(dispatch).intercept(chain -> {
+            ModuleConfig snapshot = config;
+            if (!snapshot.disableDetection || snapshot.mode != ModuleConfig.Mode.SELECTIVE
+                    || !(chain.getArg(0) instanceof ArraySet<?> uids)) {
+                return chain.proceed();
+            }
+            var filtered = new ArraySet<Integer>();
+            for (Object value : uids) {
+                if (!(value instanceof Integer uid)) return chain.proceed();
+                if (!suppressRecordingUid(snapshot, uid, getPm, packagesForUid)) filtered.add(uid);
+            }
+            if (filtered.size() == uids.size()) return chain.proceed();
+            // Never mutate the caller's original set or remove other UIDs.
+            var args = chain.getArgs().toArray();
+            args[0] = filtered;
+            return chain.proceed(args);
+        });
+    }
+
+    private boolean suppressRecordingUid(ModuleConfig snapshot, int uid, Method getPm,
+                                         Method packagesForUid) {
+        if (!snapshot.disableDetection || snapshot.mode != ModuleConfig.Mode.SELECTIVE
+                || uid < 10000 || uid > 19999
+                || snapshot.apps.stream().noneMatch(key -> key.startsWith(uid + ":"))) return false;
+        // UID-wide Android recording callbacks cannot distinguish shared-UID packages.
+        long identity = Binder.clearCallingIdentity();
+        try {
+            var packages = (String[]) packagesForUid.invoke(getPm.invoke(null), uid);
+            if (packages == null || packages.length == 0) return false;
+            for (String pkg : packages) {
+                if (!snapshot.allows(uid, pkg)) return false;
+            }
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
         }
     }
 

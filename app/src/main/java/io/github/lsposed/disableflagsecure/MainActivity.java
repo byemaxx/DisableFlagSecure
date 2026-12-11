@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private TextView status, count;
     private RadioGroup modes;
     private EditText search;
+    private Switch detection;
     private Button save;
     private AppAdapter adapter;
     private XposedService connected;
@@ -76,6 +77,10 @@ public final class MainActivity extends Activity {
         addMode("All apps", 102);
         modes.check(100);
         layout.addView(modes);
+        detection = new Switch(this);
+        detection.setText("Disable capture detection");
+        detection.setPadding(dp(4), dp(4), dp(4), dp(4));
+        layout.addView(detection, new LinearLayout.LayoutParams(-1, -2));
         search = new EditText(this);
         search.setSingleLine(true);
         search.setHint("Search apps");
@@ -143,6 +148,7 @@ public final class MainActivity extends Activity {
                 SharedPreferences remote = service.getRemotePreferences(ModuleConfig.GROUP);
                 ModuleConfig cfg = ModuleConfig.read(remote);
                 savedMode = cfg.mode;
+                detection.setChecked(cfg.disableDetection);
                 globalTransitionPending = getPreferences(MODE_PRIVATE).getInt("pending_global_boot", -1) == bootCount();
                 selected.clear();
                 selected.addAll(cfg.apps);
@@ -168,7 +174,8 @@ public final class MainActivity extends Activity {
             for (App app : apps) if (selected.contains(app.key())) installed.add(app.key());
             boolean needsReboot = rebootRequired();
             boolean ok = prefs.edit().putString(ModuleConfig.MODE, mode().name())
-                    .putStringSet(ModuleConfig.APPS, installed).commit();
+                    .putStringSet(ModuleConfig.APPS, installed)
+                    .putBoolean(ModuleConfig.DETECTION, detection.isChecked()).commit();
             if (ok) {
                 if (needsReboot) {
                     globalTransitionPending = true;
@@ -205,6 +212,8 @@ public final class MainActivity extends Activity {
         boolean ready = prefs != null;
         save.setText(rebootRequired() ? "Save (reboot required)" : "Save");
         save.setEnabled(ready);
+        detection.setEnabled(ready && mode() == ModuleConfig.Mode.SELECTIVE);
+        detection.setVisibility(mode() == ModuleConfig.Mode.SELECTIVE ? View.VISIBLE : View.GONE);
         for (int i = 0; i < modes.getChildCount(); i++) modes.getChildAt(i).setEnabled(ready);
         if (adapter != null) adapter.notifyDataSetChanged();
     }

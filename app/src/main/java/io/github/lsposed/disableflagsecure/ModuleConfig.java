@@ -10,17 +10,20 @@ final class ModuleConfig {
     static final String GROUP = "capture_policy";
     static final String MODE = "mode";
     static final String APPS = "apps";
+    static final String DETECTION = "disable_capture_detection";
     enum Mode { DISABLED, SELECTIVE, GLOBAL }
     final Mode mode;
     final Set<String> apps;
+    final boolean disableDetection;
 
-    ModuleConfig(Mode mode, Set<String> apps) {
+    ModuleConfig(Mode mode, Set<String> apps, boolean disableDetection) {
         this.mode = mode;
+        this.disableDetection = disableDetection;
         this.apps = Collections.unmodifiableSet(new HashSet<>(apps));
     }
 
     static ModuleConfig disabled() {
-        return new ModuleConfig(Mode.DISABLED, Collections.emptySet());
+        return new ModuleConfig(Mode.DISABLED, Collections.emptySet(), false);
     }
 
     static ModuleConfig read(SharedPreferences prefs) {
@@ -35,7 +38,7 @@ final class ModuleConfig {
                 if (entry instanceof String) apps.add((String) entry);
             }
         }
-        return new ModuleConfig(mode, apps);
+        return new ModuleConfig(mode, apps, Boolean.TRUE.equals(values.get(DETECTION)));
     }
 
     static String key(int uid, String packageName) {
