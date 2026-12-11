@@ -1,15 +1,28 @@
-# Enable Screenshot (formerly known as Disable FLAG_SECURE)
-Enabling screenshots in apps that normally wouldn\'t allow it, and disabling screenshot(Android 14+) & screen record(Android 15+) detection.
+# DisableFlagSecure — Selective Edition
 
-**Unofficial LSPosed versions are not supported.**
-
-## Supported OSes
-- Android 12-16 (Custom ROMs are **not** supported)
-- Xiaomi Hyper OS
-- OPlus OS (Color OS/Realme UI/Oxygen OS)
-- Samsung One UI
+Fork of LSPosed/DisableFlagSecure. Original system and OEM scope remains unchanged.
 
 ## Usage
-1. Enable the module
-2. Select **ONLY** recommended apps
-3. Reboot
+
+1. Install this fork, disable any separately installed original module, and enable this module in LSPosed using only its recommended system scope.
+2. Open DisableFlagSecure from the launcher. Wait for the LSPosed service connection.
+3. Select Disabled, Selected apps only, or All apps (original behavior).
+4. In selected mode, search and select installed primary-user applications.
+5. Save and **reboot the device**. The previous mode may remain active until reboot. Do not treat the saved configuration as live hook status.
+
+## Modes and limitations
+
+- Disabled is the default. A failed configuration read leaves protections intact for that process.
+- Selected mode only changes the system window-level FLAG_SECURE decision for allowlisted package + UID pairs. It preserves device-policy and Android 15+ sensitive-content checks when supported by the platform, and otherwise fails closed. It never enables the original global capture, virtual display, callback suppression or OEM-wide bypasses.
+- Global mode restores the upstream behavior, including its global screenshot and recording detection bypasses and OEM hooks. Explicit confirmation is required.
+- Configuration is captured at process startup; reboot after every change, especially when leaving global mode. Existing layers or other processes can otherwise retain the previous state.
+- Selected mode does not guarantee capture of separately secure SurfaceViews, DRM, overlays, work profiles, or proprietary OEM restrictions. Only the primary Android user is supported. Package/UID reuse or shared-UID packages are not a cryptographic identity boundary; review selections after reinstalling apps.
+- No Internet permission is requested. Installed app enumeration is local; configuration uses the framework's remote preferences.
+- Targets Android 12–16 per upstream. Selective behavior on OEM ROMs must be tested on-device. If remote preferences are unavailable during early boot, the process remains disabled.
+- Hot reload is disabled to avoid stale layer state after updating the module.
+
+## Validation
+
+Test with two independent FLAG_SECURE test apps. Select only one; reboot; verify the selected window can be captured and the other remains protected in screenshots, screen recording, split screen and transitions. Test Disabled and Global modes separately, rebooting between modes. Verify managed-profile and device-policy restrictions in Selected mode. Verify OxygenOS long screenshot behavior separately.
+
+Original upstream license applies.

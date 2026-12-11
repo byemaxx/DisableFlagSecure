@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">Enable Screenshot</string>
-    <string name="xposed_description">Enabling screenshots in apps that normally wouldn\'t allow it.</string>
+    <string name="app_name">DisableFlagSecure</string>
+    <string name="xposed_description">Select applications for screenshot access or enable original global behavior.</string>
 </resources>

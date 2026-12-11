@@ -32,16 +32,23 @@ public class DisableFlagSecure extends XposedModule {
     private static final String OPLUS_SCREENRECORDER = "com.oplus.screenrecorder";
 
     private static XposedModule module;
+    private ModuleConfig config = ModuleConfig.disabled();
     private Pair<String, ClassLoader> param;
     private final Set<String> hookedIds = new HashSet<>();
 
     @Override
     public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
         module = this;
+        try {
+            config = ModuleConfig.read(getRemotePreferences(ModuleConfig.GROUP));
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "Configuration unavailable; leaving protections intact", t);
+        }
     }
 
     @Override
     public void onSystemServerStarting(@NonNull SystemServerStartingParam param) {
+        if (config.mode == ModuleConfig.Mode.DISABLED) return;
         var classLoader = param.getClassLoader();
         this.param = Pair.create("system", classLoader);
         try {
@@ -50,7 +57,24 @@ public class DisableFlagSecure extends XposedModule {
             log(Log.ERROR, TAG, "deoptimize system server failed", t);
         }
 
-        hookSystemServer(classLoader);
+        if (config.mode == ModuleConfig.Mode.GLOBAL) {
+            hookSystemServer(classLoader);
+        } else if (!config.apps.isEmpty()) {
+            try {
+                hookSelectedWindows(classLoader);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "Selective window hook unavailable; protections intact", t);
+            }
+        }
+    }
+
+    private void hookSelectedWindows(ClassLoader loader) throws ReflectiveOperationException {
+        var window = loader.loadClass("com.android.server.wm.WindowState");
+        var policy = new SelectiveWindowPolicy(loader, window, config);
+        hookE(window.getDeclaredMethod("isSecureLocked")).intercept(chain -> {
+            if (policy.mayClearFlag(chain.getThisObject())) return false;
+            return chain.proceed();
+        });
     }
 
     private void hookSystemServer(ClassLoader classLoader) {
@@ -149,7 +173,7 @@ public class DisableFlagSecure extends XposedModule {
     @SuppressLint("PrivateApi")
     @Override
     public void onPackageReady(@NonNull PackageReadyParam param) {
-        if (!param.isFirstPackage()) return;
+        if (config.mode != ModuleConfig.Mode.GLOBAL || !param.isFirstPackage()) return;
 
         var classLoader = param.getClassLoader();
         var packageName = param.getPackageName();
@@ -227,32 +251,8 @@ public class DisableFlagSecure extends XposedModule {
 
     @Override
     public boolean onHotReloading(@NonNull HotReloadingParam param) {
-        param.setSavedInstanceState(this.param);
-        return true;
-    }
-
-    @Override
-    public void onHotReloaded(@NonNull HotReloadedParam param) {
-        var isSystemServer = param.isSystemServer();
-        if (param.getSavedInstanceState() instanceof Pair<?, ?> pair
-                && pair.first instanceof String packageName
-                && pair.second instanceof ClassLoader classLoader) {
-            this.param = Pair.create(packageName, classLoader);
-            try {
-                if (isSystemServer) {
-                    hookSystemServer(classLoader);
-                } else {
-                    hookPackage(packageName, classLoader);
-                }
-            } catch (Throwable tr) {
-                log(Log.ERROR, TAG, "Hot reload failed", tr);
-            }
-        }
-        param.getOldHookHandles().forEach(h -> {
-            if (!hookedIds.contains(h.getId())) {
-                h.unhook();
-            }
-        });
+        // Existing secure surfaces must be recreated after a configuration change.
+        return false;
     }
 
     private void deoptimizeSystemServer(ClassLoader classLoader) throws ClassNotFoundException {
